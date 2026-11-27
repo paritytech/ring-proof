@@ -342,10 +342,10 @@ mod tests {
             verifier_a.plonk_verifier.transcript_prelude.clone(),
         );
         for (result, proof) in claims_a {
-            batch.push(&verifier_a, proof, result);
+            batch.push(&verifier_a, proof, result).unwrap();
         }
         for (result, proof) in claims_b {
-            batch.push(&verifier_b, proof, result);
+            batch.push(&verifier_b, proof, result).unwrap();
         }
         assert!(batch.verify());
     }
@@ -365,7 +365,7 @@ mod tests {
             );
             for &item in batch_items {
                 let (result, proof) = &claims[item];
-                batch.push(&verifier, proof.clone(), *result);
+                batch.push(&verifier, proof.clone(), *result).unwrap();
             }
             batch.randomizers().collect::<Vec<_>>()
         };
@@ -395,7 +395,7 @@ mod tests {
             verifier.plonk_verifier.transcript_prelude.clone(),
         );
         for (proof, result) in proofs.into_iter().zip(tampered_results) {
-            batch.push(&verifier, proof, result);
+            batch.push(&verifier, proof, result).unwrap();
         }
         assert!(!batch.verify());
     }
@@ -426,7 +426,7 @@ mod tests {
         let proofs = vec![proof.clone(), proof.clone()];
         assert!(BatchItem::new(&verifier, proof.clone(), crafted).is_none());
 
-        // A caller can ignore the `bool` of `push`. The batch without the
+        // A caller can ignore the `Err` of `push`. The batch without the
         // crafted item is valid or empty, so the batch must stay failed:
         // later pushes and `verify` return false.
         let new_batch = || {
@@ -436,12 +436,12 @@ mod tests {
             )
         };
         let mut batch = new_batch();
-        assert!(batch.push(&verifier, proof.clone(), result));
-        assert!(!batch.push(&verifier, proof.clone(), crafted));
-        assert!(!batch.push(&verifier, proof.clone(), result));
+        assert!(batch.push(&verifier, proof.clone(), result).is_ok());
+        assert!(batch.push(&verifier, proof.clone(), crafted).is_err());
+        assert!(batch.push(&verifier, proof.clone(), result).is_err());
         assert!(!batch.verify());
         let mut batch = new_batch();
-        assert!(!batch.push(&verifier, proof.clone(), crafted));
+        assert!(batch.push(&verifier, proof.clone(), crafted).is_err());
         assert!(!batch.verify());
 
         assert!(!verifier.verify(proof, crafted));

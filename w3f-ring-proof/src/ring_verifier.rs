@@ -119,7 +119,7 @@ where
             self.plonk_verifier.transcript_prelude.clone(),
         );
         for (proof, result) in proofs.into_iter().zip(results) {
-            if !batch.push(self, proof, result) {
+            if batch.push(self, proof, result).is_err() {
                 return false;
             }
         }

@@ -60,6 +60,10 @@ impl<E: Pairing> BatchItem<E> {
     }
 }
 
+/// Error of [`BatchVerifier::push`]: the batch is poisoned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PushError;
+
 /// Batch verifier for ring proofs across one or more rings.
 ///
 /// Verifies proofs from one or more rings (keysets) in a single batched
@@ -97,29 +101,29 @@ where
 
     /// Adds a ring proof to the batch.
     ///
-    /// Returns `false`, and does not add the proof, if [`BatchItem::new`]
+    /// Returns an error, and does not add the proof, if [`BatchItem::new`]
     /// returns `None`. Then the batch is poisoned: it drops all its proofs,
-    /// all later calls return `false`, and [`verify`](Self::verify) returns
+    /// all later calls return an error, and [`verify`](Self::verify) returns
     /// `false`.
     pub fn push<J>(
         &mut self,
         verifier: &RingVerifier<E::ScalarField, KZG<E>, J, T>,
         proof: RingProof<E::ScalarField, KZG<E>>,
         result: Affine<J>,
-    ) -> bool
+    ) -> Result<(), PushError>
     where
         J: TECurveConfig<BaseField = E::ScalarField>,
     {
         if self.poisoned {
-            return false;
+            return Err(PushError);
         }
         let Some(item) = BatchItem::new(verifier, proof, result) else {
             self.poisoned = true;
             self.items.clear();
-            return false;
+            return Err(PushError);
         };
         self.push_prepared(item);
-        true
+        Ok(())
     }
 
     /// Adds a prepared [`BatchItem`] to the batch.
@@ -143,7 +147,7 @@ where
 
     /// Verifies all the pushed proofs in a single batched pairing check.
     ///
-    /// Returns `false` if a [`push`](Self::push) returned `false`.
+    /// Returns `false` if a [`push`](Self::push) returned an error.
     pub fn verify(&self) -> bool {
         if self.poisoned {
             return false;
