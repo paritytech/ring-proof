@@ -61,7 +61,7 @@ mod tests {
 
     use w3f_plonk_common::test_helpers::random_vec;
 
-    use crate::multi_ring_batch_verifier::BatchVerifier;
+    use crate::multi_ring_batch_verifier::{BatchItem, BatchVerifier};
     use crate::ring::{Ring, RingBuilderKey};
     use crate::ring_prover::RingProver;
     use crate::ring_verifier::RingVerifier;
@@ -342,10 +342,10 @@ mod tests {
             verifier_a.plonk_verifier.transcript_prelude.clone(),
         );
         for (result, proof) in claims_a {
-            batch.push(&verifier_a, proof, result);
+            batch.push(&verifier_a, proof, result).unwrap();
         }
         for (result, proof) in claims_b {
-            batch.push(&verifier_b, proof, result);
+            batch.push(&verifier_b, proof, result).unwrap();
         }
         assert!(batch.verify());
     }
@@ -365,7 +365,7 @@ mod tests {
             );
             for &item in batch_items {
                 let (result, proof) = &claims[item];
-                batch.push(&verifier, proof.clone(), *result);
+                batch.push(&verifier, proof.clone(), *result).unwrap();
             }
             batch.randomizers().collect::<Vec<_>>()
         };
@@ -395,8 +395,112 @@ mod tests {
             verifier.plonk_verifier.transcript_prelude.clone(),
         );
         for (proof, result) in proofs.into_iter().zip(tampered_results) {
-            batch.push(&verifier, proof, result);
+            batch.push(&verifier, proof, result).unwrap();
         }
         assert!(!batch.verify());
+    }
+
+    fn point_with_z_zero_sum(seed: EdwardsAffine) -> EdwardsAffine {
+        use ark_ec::twisted_edwards::TECurveConfig;
+        use ark_ff::Field;
+
+        let (a, d) = (BandersnatchConfig::COEFF_A, BandersnatchConfig::COEFF_D);
+        EdwardsAffine::new_unchecked(
+            ((a * d).sqrt().unwrap() * seed.x).inverse().unwrap(),
+            (a / d).sqrt().unwrap() / seed.y,
+        )
+    }
+
+    #[test]
+    fn verifier_rejects_a_result_with_sum_at_infinity() {
+        use ark_ff::Zero;
+
+        let (verifier, claims) = _test_ring_proof::<KZG<Bls12_381>>(2usize.pow(9), 1);
+        let (result, proof) = claims[0].clone();
+
+        let seed = verifier.piop_params.seed;
+        let crafted = point_with_z_zero_sum(seed);
+        assert!(crafted.is_on_curve());
+        assert!((seed + crafted).z.is_zero());
+
+        let proofs = vec![proof.clone(), proof.clone()];
+        assert!(BatchItem::new(&verifier, proof.clone(), crafted).is_none());
+
+        // A caller can ignore the `Err` of `push`. The batch without the
+        // crafted item is valid or empty, so the batch must stay failed:
+        // later pushes and `verify` return false.
+        let new_batch = || {
+            BatchVerifier::new(
+                verifier.pcs_vk().clone(),
+                verifier.plonk_verifier.transcript_prelude.clone(),
+            )
+        };
+        let mut batch = new_batch();
+        assert!(batch.push(&verifier, proof.clone(), result).is_ok());
+        assert!(batch.push(&verifier, proof.clone(), crafted).is_err());
+        assert!(batch.push(&verifier, proof.clone(), result).is_err());
+        assert!(!batch.verify());
+        let mut batch = new_batch();
+        assert!(batch.push(&verifier, proof.clone(), crafted).is_err());
+        assert!(!batch.verify());
+
+        assert!(!verifier.verify(proof, crafted));
+        assert!(!verifier.verify_batch(proofs.clone(), vec![result, crafted]));
+        assert!(!verifier.verify_batch_kzg(proofs, vec![result, crafted]));
+    }
+
+    // `BandersnatchSha512Tai::ACCUMULATOR_BASE` of ark-vrf 0.6.2, in twisted Edwards form.
+    const SW_SUITE_SEED: EdwardsAffine = EdwardsAffine::new_unchecked(
+        ark_ff::MontFp!(
+            "2700401890472116665171459958168070562291641525672430967222780402008699097111"
+        ),
+        ark_ff::MontFp!(
+            "33218820156297799156381663545258479373592846405368020030408928249778383870519"
+        ),
+    );
+
+    // ark-vrf's short Weierstrass Bandersnatch suite has a seed outside the
+    // prime-order subgroup. With such a seed, a prime-order result can give
+    // `Z = 0`, so a subgroup check on the result does not prevent the panic.
+    #[test]
+    fn verifier_rejects_a_prime_order_result_with_an_off_subgroup_seed() {
+        use ark_ff::Zero;
+
+        let (mut verifier, claims) = _test_ring_proof::<KZG<Bls12_381>>(2usize.pow(9), 1);
+        let proof = claims[0].1.clone();
+
+        let seed = SW_SUITE_SEED;
+        verifier.piop_params.seed = seed;
+        let result = point_with_z_zero_sum(seed);
+        assert!(seed.is_on_curve() && !seed.is_in_correct_subgroup_assuming_on_curve());
+        assert!(result.is_on_curve() && result.is_in_correct_subgroup_assuming_on_curve());
+        assert!((seed + result).z.is_zero());
+
+        assert!(!verifier.verify(proof.clone(), result));
+        assert!(BatchItem::new(&verifier, proof, result).is_none());
+    }
+
+    // The steps of `BatchItem::new` with a subgroup check on the result in
+    // place of `checked_add`. The result passes the check, and `into_affine`
+    // panics on `Z = 0`. A user can send such a result on purpose: it is a
+    // valid prime-order point, so checked deserialization also accepts it.
+    #[test]
+    #[should_panic(expected = "called `Option::unwrap()` on a `None` value")]
+    fn subgroup_check_on_the_result_does_not_prevent_the_panic() {
+        use crate::piop::PiopVerifier;
+
+        let (mut verifier, claims) = _test_ring_proof::<KZG<Bls12_381>>(2usize.pow(9), 1);
+        let proof = claims[0].1.clone();
+        verifier.piop_params.seed = SW_SUITE_SEED;
+        let result = point_with_z_zero_sum(SW_SUITE_SEED);
+
+        let _ = verifier
+            .plonk_verifier
+            .restore_fs_with_rng::<PiopVerifier<_, _, EdwardsAffine>, _, _, _>(&result, &proof);
+        let seed = verifier.piop_params.seed;
+        if !result.is_in_correct_subgroup_assuming_on_curve() {
+            return;
+        }
+        let _seed_plus_result = (seed + result).into_affine();
     }
 }
